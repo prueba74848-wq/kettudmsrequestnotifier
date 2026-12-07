@@ -15,6 +15,7 @@
 
   // Channels already notified this session (one alert per request)
   const notified = new Set();
+  let checkedThisSession = false;
 
   const getStore = (name) => {
     try { return findByStoreName(name); } catch (e) { return null; }
@@ -38,23 +39,40 @@
     } catch (e) { return null; }
   };
 
+  // Snowflake id -> ms timestamp (precision loss is negligible here)
+  const idToTime = (id) => Math.floor(Number(id) / 4194304) + 1420070400000;
+
   function checkPendingOnStart() {
     try {
+      if (checkedThisSession) return;
       const pending = getPendingIds();
-      if (!pending) return;
-      // First run: just remember what's already there, notify nothing
-      if (!Array.isArray(storage.knownRequests)) {
+      if (!pending || !pending.length) return; // store not loaded yet; the next event retries
+      checkedThisSession = true;
+
+      const now = Date.now();
+      // First run: remember what's there and when, notify nothing
+      if (!Array.isArray(storage.knownRequests) || !storage.lastSeen) {
         storage.knownRequests = pending;
+        storage.lastSeen = now;
         return;
       }
+
       const known = new Set(storage.knownRequests);
-      const fresh = pending.filter((id) => !known.has(id));
-      // Keep only requests that are still pending, plus the new ones
-      storage.knownRequests = pending;
+      const channelStore = getStore("ChannelStore");
+      // New = not seen before AND its latest message arrived after we last looked
+      const fresh = pending.filter((id) => {
+        if (known.has(id)) return false;
+        const last = channelStore?.getChannel?.(id)?.lastMessageId;
+        return last ? idToTime(last) > storage.lastSeen : false;
+      });
+
+      // Never shrink the known list (the store can load partially); only add
+      pending.forEach((id) => known.add(id));
+      storage.knownRequests = Array.from(known);
+      storage.lastSeen = now;
       fresh.forEach((id) => notified.add(id));
-      if (!fresh.length) return;
-      const spamCount = fresh.filter(isSpamRequest).length;
-      const count = storage.notifySpam ? fresh.length : fresh.length - spamCount;
+
+      const count = storage.notifySpam ? fresh.length : fresh.filter((id) => !isSpamRequest(id)).length;
       if (count <= 0) return;
       showToast(
         `You have ${count} new DM request${count > 1 ? "s" : ""} since last time`,
@@ -112,7 +130,7 @@
   }
 
   function onConnectionOpen() {
-    setTimeout(checkPendingOnStart, 3000);
+    [3000, 8000].forEach((t) => setTimeout(checkPendingOnStart, t));
   }
 
   function Settings() {
@@ -146,13 +164,14 @@
       FluxDispatcher.subscribe("MESSAGE_CREATE", onMessageCreate);
       FluxDispatcher.subscribe("CHANNEL_CREATE", onChannelCreate);
       FluxDispatcher.subscribe("CONNECTION_OPEN", onConnectionOpen);
-      setTimeout(checkPendingOnStart, 3000);
+      [3000, 8000, 15000].forEach((t) => setTimeout(checkPendingOnStart, t));
     },
     onUnload() {
       FluxDispatcher.unsubscribe("MESSAGE_CREATE", onMessageCreate);
       FluxDispatcher.unsubscribe("CHANNEL_CREATE", onChannelCreate);
       FluxDispatcher.unsubscribe("CONNECTION_OPEN", onConnectionOpen);
       notified.clear();
+      checkedThisSession = false;
     },
     settings: Settings,
   };
